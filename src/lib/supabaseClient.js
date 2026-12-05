@@ -1687,10 +1687,30 @@ export const dbService = {
         : rows;
       if (!selectedRows || selectedRows.length === 0) return 0;
       const chunkSize = 100;
+      const omittedCols = new Set();
       for (let i = 0; i < selectedRows.length; i += chunkSize) {
-        const chunk = selectedRows.slice(i, i + chunkSize);
-        const { error } = await client.from(table).upsert(chunk, { onConflict: "id" });
-        if (error) {
+        let chunk = selectedRows.slice(i, i + chunkSize).map((row) => {
+          if (omittedCols.size === 0) return row;
+          const copy = { ...row };
+          for (const col of omittedCols) delete copy[col];
+          return copy;
+        });
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const { error } = await client.from(table).upsert(chunk, { onConflict: "id" });
+          if (!error) break;
+          const colMatch =
+            error.message?.match(/Could not find the '([a-zA-Z0-9_]+)' column/) ||
+            error.message?.match(/column "([a-zA-Z0-9_]+)" of relation/) ||
+            error.message?.match(/column [a-zA-Z0-9_]+\.([a-zA-Z0-9_]+) does not exist/);
+          if (colMatch && colMatch[1] && !omittedCols.has(colMatch[1])) {
+            omittedCols.add(colMatch[1]);
+            chunk = chunk.map((row) => {
+              const copy = { ...row };
+              delete copy[colMatch[1]];
+              return copy;
+            });
+            continue;
+          }
           throw new Error(`Lỗi bảng "${table}": ${error.message}`);
         }
       }

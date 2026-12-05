@@ -10,22 +10,77 @@ import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from "@goo
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DEFAULT_GEMINI_MODEL = (process.env.GEMINI_MODEL || "").trim() || "gemini-4-hydrogen";
+const DEFAULT_GEMINI_MODEL = (process.env.GEMINI_MODEL || "").trim() || "gemini-3-flash-preview";
+const GEMINI_MODEL_COOLDOWN_MS = 3 * 60 * 1000;
+const unhealthyGeminiModels = new Map<string, number>();
 
-function getGeminiClient() {
-  const key = (process.env.GEMINI_API_KEY || "").trim();
-  if (!key || key === "MY_GEMINI_API_KEY") {
-    return null;
-  }
+function getGeminiModelCandidates(): string[] {
+  const rawList = [
+    DEFAULT_GEMINI_MODEL,
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+  ];
+  const unique = Array.from(new Set(rawList.map((m) => m.trim()).filter(Boolean)));
+  const now = Date.now();
+  const healthy = unique.filter((m) => {
+    const failedAt = unhealthyGeminiModels.get(m);
+    if (!failedAt) return true;
+    if (now - failedAt >= GEMINI_MODEL_COOLDOWN_MS) {
+      unhealthyGeminiModels.delete(m);
+      return true;
+    }
+    return false;
+  });
+  return healthy.length > 0 ? healthy : unique;
+}
+
+function markGeminiModelUnhealthy(model: string) {
+  unhealthyGeminiModels.set(model, Date.now());
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = ((err as Error)?.message || "").toLowerCase();
+  return (
+    msg.includes("504") ||
+    msg.includes("deadline_exceeded") ||
+    msg.includes("deadline expired") ||
+    msg.includes("etimedout") ||
+    msg.includes("timeout") ||
+    msg.includes("aborted") ||
+    msg.includes("503") ||
+    msg.includes("unavailable") ||
+    msg.includes("high demand") ||
+    msg.includes("404") ||
+    msg.includes("not found") ||
+    msg.includes("no longer available") ||
+    msg.includes("429") ||
+    msg.includes("resource_exhausted")
+  );
+}
+
+function createGeminiClientForKey(key: string) {
   return new GoogleGenAI({
     apiKey: key,
     httpOptions: {
-      timeout: 18000,
+      timeout: 11000,
       headers: {
         "User-Agent": "aistudio-build",
       },
     },
   });
+}
+
+function getGeminiClients(): GoogleGenAI[] {
+  const keys = [
+    (process.env.GEMINI_API_KEY || "").trim(),
+    (process.env.GEMINI_API_KEY_BACKUP || "").trim(),
+  ].filter((k, idx, arr) => k && k !== "MY_GEMINI_API_KEY" && arr.indexOf(k) === idx);
+  return keys.map(createGeminiClientForKey);
+}
+
+function getGeminiClient() {
+  return getGeminiClients()[0] || null;
 }
 
 const MOVIX_CHAT_TOOLS: FunctionDeclaration[] = [
@@ -1485,10 +1540,10 @@ async function startServer() {
     return { status, msg };
   };
 
-  // API (AI Chatbot - JSON chuẩn, nhanh với ThinkingLevel.LOW)
+  // API (AI Chatbot - JSON chuẩn, nhanh với ThinkingLevel.LOW & tự fallback model khỏe)
   app.post("/api/chat", async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
+    const clients = getGeminiClients();
+    if (clients.length === 0) {
       return res.status(503).json({
         error:
           "Chưa cấu hình GEMINI_API_KEY trong Settings > Secrets (hoặc file .env) trên máy chủ để dùng chế độ Gemini AI.",
@@ -1502,11 +1557,10 @@ async function startServer() {
       return res.status(400).json({ error: "Nội dung tin nhắn không được để trống." });
     }
 
-    const session = createChatSession(ai, body, message);
-
-    try {
-      let response = await ai.models.generateContent({
-        model: DEFAULT_GEMINI_MODEL,
+    const runChatWithTarget = async (client: GoogleGenAI, model: string) => {
+      const session = createChatSession(client, body, message);
+      let response = await client.models.generateContent({
+        model,
         contents: session.contents as never,
         config: session.geminiChatConfig,
       });
@@ -1543,8 +1597,8 @@ async function startServer() {
           parts: responseParts,
         });
 
-        response = await ai.models.generateContent({
-          model: DEFAULT_GEMINI_MODEL,
+        response = await client.models.generateContent({
+          model,
           contents: session.contents as never,
           config: session.geminiChatConfig,
         });
@@ -1553,31 +1607,48 @@ async function startServer() {
       const replyText =
         (response.text || "").trim() ||
         "Tôi đã kiểm tra dữ liệu Movix cho bạn, mời bạn xem các gợi ý bên dưới nhé!";
-      return res.json({
+      return {
         reply: replyText,
-        model: DEFAULT_GEMINI_MODEL,
+        model,
         toolsUsed: Array.from(new Set(session.toolsUsed)),
         actions: session.collectedActions,
         autoNavigate: session.navState.autoNavigateTarget,
-      });
-    } catch (err) {
-      const { status, msg } = mapGeminiHttpStatus(err);
-      return res.status(status).json({
-        error: `Lỗi Gemini AI (${status}): ${msg}`,
-        code:
-          status === 504
-            ? "GEMINI_TIMEOUT"
-            : status === 503
-            ? "GEMINI_UNAVAILABLE"
-            : undefined,
-      });
+      };
+    };
+
+    const models = getGeminiModelCandidates();
+    let lastError: unknown = null;
+    for (const client of clients) {
+      for (const model of models) {
+        try {
+          const payload = await runChatWithTarget(client, model);
+          return res.json(payload);
+        } catch (err) {
+          lastError = err;
+          if (!isRetryableGeminiError(err)) {
+            break;
+          }
+          markGeminiModelUnhealthy(model);
+        }
+      }
     }
+
+    const { status, msg } = mapGeminiHttpStatus(lastError);
+    return res.status(status).json({
+      error: `Lỗi Gemini AI (${status}): ${msg}`,
+      code:
+        status === 504
+          ? "GEMINI_TIMEOUT"
+          : status === 503
+          ? "GEMINI_UNAVAILABLE"
+          : undefined,
+    });
   });
 
-  // API (AI Chatbot - Streaming SSE): Trả chữ ngay từng phần kết hợp ThinkingLevel.LOW
+  // API (AI Chatbot - Streaming SSE): Trả chữ ngay từng phần kết hợp ThinkingLevel.LOW & tự fallback model khỏe
   app.post("/api/chat/stream", async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
+    const clients = getGeminiClients();
+    if (clients.length === 0) {
       return res.status(503).json({
         error:
           "Chưa cấu hình GEMINI_API_KEY trong Settings > Secrets (hoặc file .env) trên máy chủ để dùng chế độ Gemini AI.",
@@ -1591,7 +1662,6 @@ async function startServer() {
       return res.status(400).json({ error: "Nội dung tin nhắn không được để trống." });
     }
 
-    const session = createChatSession(ai, body, message);
     let sseStarted = false;
     let clientClosed = false;
     res.on("close", () => {
@@ -1618,113 +1688,140 @@ async function startServer() {
 
     startSse();
 
-    try {
+    const runStreamWithTarget = async (client: GoogleGenAI, model: string) => {
+      const session = createChatSession(client, body, message);
       let fullText = "";
+      let emittedTextChunk = false;
 
-      for (let step = 0; step < 3; step++) {
-        const stream = await ai.models.generateContentStream({
-          model: DEFAULT_GEMINI_MODEL,
-          contents: session.contents as never,
-          config: session.geminiChatConfig,
-        });
+      try {
+        for (let step = 0; step < 3; step++) {
+          const stream = await client.models.generateContentStream({
+            model,
+            contents: session.contents as never,
+            config: session.geminiChatConfig,
+          });
 
-        const turnCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> = [];
-        const modelParts: Array<Record<string, unknown>> = [];
+          const turnCalls: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> = [];
+          const modelParts: Array<Record<string, unknown>> = [];
 
-        for await (const chunk of stream) {
-          if (clientClosed) break;
+          for await (const chunk of stream) {
+            if (clientClosed) break;
 
-          const candidateParts = chunk.candidates?.[0]?.content?.parts;
-          if (Array.isArray(candidateParts) && candidateParts.length > 0) {
-            for (const p of candidateParts) {
-              modelParts.push(p as unknown as Record<string, unknown>);
+            const candidateParts = chunk.candidates?.[0]?.content?.parts;
+            if (Array.isArray(candidateParts) && candidateParts.length > 0) {
+              for (const p of candidateParts) {
+                modelParts.push(p as unknown as Record<string, unknown>);
+              }
+            }
+
+            if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+              for (const c of chunk.functionCalls) {
+                turnCalls.push({
+                  id: c.id,
+                  name: c.name,
+                  args: (c.args || {}) as Record<string, unknown>,
+                });
+              }
+            }
+
+            if (chunk.text) {
+              emittedTextChunk = true;
+              fullText += chunk.text;
+              writeSse({ type: "chunk", text: chunk.text });
             }
           }
 
-          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-            for (const c of chunk.functionCalls) {
-              turnCalls.push({
-                id: c.id,
-                name: c.name,
-                args: (c.args || {}) as Record<string, unknown>,
-              });
+          if (clientClosed || turnCalls.length === 0) {
+            break;
+          }
+
+          session.contents.push({
+            role: "model",
+            parts:
+              modelParts.length > 0
+                ? modelParts
+                : turnCalls.map((c) => ({
+                    functionCall: {
+                      ...(c.id ? { id: c.id } : {}),
+                      name: c.name,
+                      args: c.args || {},
+                    },
+                  })),
+          });
+
+          const responseParts: Array<Record<string, unknown>> = [];
+          for (const call of turnCalls) {
+            const fnName = call.name || "";
+            session.toolsUsed.push(fnName);
+            let fnResult: unknown;
+            try {
+              fnResult = session.executeToolCall(fnName, call.args || {});
+            } catch (toolErr) {
+              fnResult = { error: (toolErr as Error).message };
             }
+            responseParts.push({
+              functionResponse: {
+                id: call.id,
+                name: fnName,
+                response: { result: fnResult },
+              },
+            });
           }
 
-          if (chunk.text) {
-            fullText += chunk.text;
-            writeSse({ type: "chunk", text: chunk.text });
-          }
-        }
-
-        if (clientClosed || turnCalls.length === 0) {
-          break;
-        }
-
-        session.contents.push({
-          role: "model",
-          parts:
-            modelParts.length > 0
-              ? modelParts
-              : turnCalls.map((c) => ({
-                  functionCall: {
-                    ...(c.id ? { id: c.id } : {}),
-                    name: c.name,
-                    args: c.args || {},
-                  },
-                })),
-        });
-
-        const responseParts: Array<Record<string, unknown>> = [];
-        for (const call of turnCalls) {
-          const fnName = call.name || "";
-          session.toolsUsed.push(fnName);
-          let fnResult: unknown;
-          try {
-            fnResult = session.executeToolCall(fnName, call.args || {});
-          } catch (toolErr) {
-            fnResult = { error: (toolErr as Error).message };
-          }
-          responseParts.push({
-            functionResponse: {
-              id: call.id,
-              name: fnName,
-              response: { result: fnResult },
-            },
+          session.contents.push({
+            role: "user",
+            parts: responseParts,
           });
         }
 
-        session.contents.push({
-          role: "user",
-          parts: responseParts,
-        });
+        if (!clientClosed && !res.writableEnded) {
+          const finalReply =
+            fullText.trim() ||
+            "Tôi đã kiểm tra dữ liệu Movix cho bạn, mời bạn xem các gợi ý bên dưới nhé!";
+          writeSse({
+            type: "done",
+            reply: finalReply,
+            model,
+            toolsUsed: Array.from(new Set(session.toolsUsed)),
+            actions: session.collectedActions,
+            autoNavigate: session.navState.autoNavigateTarget,
+          });
+        }
+        return { completed: true };
+      } catch (err) {
+        return { completed: false, emittedTextChunk, err };
+      }
+    };
+
+    try {
+      const models = getGeminiModelCandidates();
+      let lastError: unknown = null;
+      let succeeded = false;
+
+      outer: for (const client of clients) {
+        for (const model of models) {
+          if (clientClosed) break outer;
+          const attempt = await runStreamWithTarget(client, model);
+          if (attempt.completed) {
+            succeeded = true;
+            break outer;
+          }
+          lastError = attempt.err;
+          if (attempt.emittedTextChunk || !isRetryableGeminiError(attempt.err)) {
+            break outer;
+          }
+          markGeminiModelUnhealthy(model);
+        }
       }
 
-      if (!clientClosed && !res.writableEnded) {
-        const finalReply =
-          fullText.trim() ||
-          "Tôi đã kiểm tra dữ liệu Movix cho bạn, mời bạn xem các gợi ý bên dưới nhé!";
-        writeSse({
-          type: "done",
-          reply: finalReply,
-          model: DEFAULT_GEMINI_MODEL,
-          toolsUsed: Array.from(new Set(session.toolsUsed)),
-          actions: session.collectedActions,
-          autoNavigate: session.navState.autoNavigateTarget,
-        });
-      }
-    } catch (err) {
-      const { status, msg } = mapGeminiHttpStatus(err);
-      const code =
-        status === 504
-          ? "GEMINI_TIMEOUT"
-          : status === 503
-          ? "GEMINI_UNAVAILABLE"
-          : undefined;
-      if (!sseStarted) {
-        return res.status(status).json({ error: `Lỗi Gemini AI (${status}): ${msg}`, code });
-      }
-      if (!clientClosed && !res.writableEnded) {
+      if (!succeeded && !clientClosed && lastError) {
+        const { status, msg } = mapGeminiHttpStatus(lastError);
+        const code =
+          status === 504
+            ? "GEMINI_TIMEOUT"
+            : status === 503
+            ? "GEMINI_UNAVAILABLE"
+            : undefined;
         writeSse({ type: "error", status, error: `Lỗi Gemini AI (${status}): ${msg}`, code });
       }
     } finally {

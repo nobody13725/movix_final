@@ -1437,10 +1437,10 @@ export default function Chatbot({ go, user }) {
       let streamStarted = false;
       try {
         const controller = new AbortController();
-        let timer = setTimeout(() => controller.abort(), 15000);
+        let timer = setTimeout(() => controller.abort(), 25000);
         const resetIdleTimer = () => {
           clearTimeout(timer);
-          timer = setTimeout(() => controller.abort(), 15000);
+          timer = setTimeout(() => controller.abort(), 25000);
         };
 
         const res = await fetch("/api/chat/stream", {

@@ -123,6 +123,11 @@ export const authService = {
       if (error) throw error;
     }
     authenticatedUser = null;
+    if (cfAutoSyncTimer) {
+      clearTimeout(cfAutoSyncTimer);
+      cfAutoSyncTimer = null;
+    }
+    lastCfSyncSignature = "";
     clearCachedAccountData();
   },
   isAdmin(user) {
@@ -735,6 +740,47 @@ function clearCachedAccountData() {
   saveDb(db, { sync: false });
 }
 
+let cfAutoSyncTimer = null;
+let lastCfSyncSignature = "";
+
+function resolveCfSyncScope() {
+  const cur = authService.getCurrentUser();
+  if (!cur) {
+    return { sync_mode: "catalog_only", scoped_user_id: null, scoped_email: null };
+  }
+  if (authService.isStaffOrAdmin(cur)) {
+    return { sync_mode: "full", scoped_user_id: null, scoped_email: null };
+  }
+  return {
+    sync_mode: "user_scoped",
+    scoped_user_id: cur.id || null,
+    scoped_email: cur.email || null,
+  };
+}
+
+function buildCfSyncPayload(db) {
+  const scope = resolveCfSyncScope();
+  const payload = {
+    sync_mode: scope.sync_mode,
+    allow_empty_orders_prune: scope.sync_mode === "full",
+    scoped_user_id: scope.scoped_user_id,
+    scoped_email: scope.scoped_email,
+    films: db?.films || [],
+    users: db?.users || [],
+    orders: db?.orders || [],
+    comments: db?.comments || [],
+  };
+  const signature = JSON.stringify({
+    sync_mode: payload.sync_mode,
+    scoped_user_id: payload.scoped_user_id,
+    films: payload.films.map((f) => [f.id, f.title, f.genre, f.categoryIds]),
+    users: payload.users.map((u) => [u.id, u.email, u.role]),
+    orders: payload.orders.map((o) => [o.id, o.userId, o.filmId, o.orderStatus]),
+    comments: payload.comments.map((c) => [c.id, c.userId, c.filmId, c.rate, c.content]),
+  });
+  return { payload, signature };
+}
+
 export const cfService = {
   async getRecommendationsByUser(userId, topN = 5) {
     const uid = encodeURIComponent(String(userId || "guest"));
@@ -769,22 +815,66 @@ export const cfService = {
     }
     return null;
   },
-  async syncCatalog() {
+  async syncCatalog({ force = false, db = null } = {}) {
     try {
-      const db = getDb();
-      await fetch("/api/cf/sync", {
+      const sourceDb = db || getDb();
+      const { payload, signature } = buildCfSyncPayload(sourceDb);
+      if (!force && signature === lastCfSyncSignature) {
+        return { ok: true, skipped: true, sync_mode: payload.sync_mode };
+      }
+      const res = await fetch("/api/cf/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          films: db.films || [],
-          users: db.users || [],
-          orders: db.orders || [],
-          comments: db.comments || [],
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res.ok) {
+        lastCfSyncSignature = signature;
+        const data = await res.json();
+        if (data?.retrained || Number(data?.films_synced || 0) > 0) {
+          notifySubscribers();
+        }
+        return data;
+      }
     } catch (e) {
       console.warn("CF catalog sync warning:", e);
     }
+    return null;
+  },
+  scheduleAutoSync(db = null, { delayMs = 400 } = {}) {
+    if (cfAutoSyncTimer) clearTimeout(cfAutoSyncTimer);
+    cfAutoSyncTimer = setTimeout(() => {
+      cfAutoSyncTimer = null;
+      void cfService.syncCatalog({ db });
+    }, delayMs);
+  },
+  async syncDirectFromSupabase({ force = false } = {}) {
+    const client = getSupabaseClient();
+    const config = getSupabaseConfig();
+    const headers = { "Content-Type": "application/json" };
+    if (client) {
+      const { data } = await client.auth.getSession();
+      const token = data?.session?.access_token;
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    }
+    const res = await fetch("/api/cf/sync-supabase", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        supabaseUrl: config?.url || "",
+        anonKey: config?.anonKey || "",
+        force,
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(json?.error || "Không thể đồng bộ trực tiếp từ Supabase sang SVD.");
+    }
+    if (!json?.skipped && (json?.retrained || Number(json?.films_synced || 0) > 0)) {
+      notifySubscribers();
+    }
+    return json;
   },
 };
 
@@ -1444,6 +1534,7 @@ export const dbService = {
       item.id === id ? { ...item, orderStatus: "cancelled", updatedAt: new Date().toISOString() } : item
     );
     saveDb(db, { sync: false });
+    cfService.scheduleAutoSync();
     return true;
   },
   updateOrderStatus(id, newStatus, actorName) {
@@ -2066,6 +2157,9 @@ export const dbService = {
 
     if (automatic) localStorage.setItem(STORAGE_KEY_REMOTE_SYNCED, "true");
     saveDb(db, { sync: false });
+    if (filmsRaw.length > 0 || commentsRaw.length > 0 || ordersRaw.length > 0) {
+      cfService.scheduleAutoSync();
+    }
     if (hasDbChanges(concurrentChanges)) {
       mergePendingChanges(concurrentChanges);
       if (autoSyncTimer) clearTimeout(autoSyncTimer);

@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { spawnSync } from "child_process";
@@ -284,6 +285,234 @@ function runPythonEngine(args: string[], stdinPayload?: unknown) {
   return runPythonScript(PYTHON_ENGINE, args, stdinPayload);
 }
 
+interface DirectSupabaseSyncOptions {
+  accessToken?: string;
+  supabaseUrl?: string;
+  supabaseKey?: string;
+  force?: boolean;
+}
+
+const directSupabaseSyncState: {
+  lastHash: string | null;
+  lastCatalogHash: string | null;
+  lastSyncedAt: string | null;
+  lastMode: string | null;
+  lastSummary: Record<string, unknown> | null;
+  lastError: string | null;
+  inFlight: Promise<Record<string, unknown>> | null;
+} = {
+  lastHash: null,
+  lastCatalogHash: null,
+  lastSyncedAt: null,
+  lastMode: null,
+  lastSummary: null,
+  lastError: null,
+  inFlight: null,
+};
+
+function decodeJwtPayloadUnsafe(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const json = Buffer.from(parts[1], "base64url").toString("utf-8");
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSupabaseRestTarget(options?: DirectSupabaseSyncOptions) {
+  const envUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const reqUrl = String(options?.supabaseUrl || "").trim().replace(/\/+$/, "");
+  const isValidSupabaseUrl = (u: string) => /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(u);
+  const url = envUrl || (isValidSupabaseUrl(reqUrl) ? reqUrl : "");
+
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    String(options?.supabaseKey || "").trim()
+  ).trim();
+
+  return { url, serviceRoleKey, anonKey };
+}
+
+async function fetchSupabaseRestTable(
+  baseUrl: string,
+  apiKey: string,
+  bearerToken: string,
+  table: string,
+  select = "*"
+): Promise<Record<string, unknown>[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`${baseUrl}/rest/v1/${encodeURIComponent(table)}?select=${encodeURIComponent(select)}`, {
+      method: "GET",
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: "application/json",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Supabase REST (${table}) HTTP ${res.status}: ${errText.slice(0, 180)}`);
+    }
+    const json = await res.json();
+    return Array.isArray(json) ? (json as Record<string, unknown>[]) : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runDirectSupabaseSyncInternal(options: DirectSupabaseSyncOptions = {}) {
+  const { url, serviceRoleKey, anonKey } = resolveSupabaseRestTarget(options);
+  if (!url) {
+    return { ok: false, skipped: true, reason: "missing_supabase_url" };
+  }
+
+  const accessToken = String(options.accessToken || "").trim();
+  const hasServiceRole = Boolean(serviceRoleKey);
+  const apiKey = serviceRoleKey || anonKey;
+  if (!apiKey) {
+    return { ok: false, skipped: true, reason: "missing_supabase_key" };
+  }
+
+  let syncMode: "full" | "user_scoped" | "catalog_only" = "catalog_only";
+  let bearer = apiKey;
+  let scopedUserId: string | undefined;
+  let scopedEmail: string | undefined;
+
+  if (hasServiceRole) {
+    syncMode = "full";
+    bearer = serviceRoleKey;
+  } else if (accessToken) {
+    bearer = accessToken;
+    const jwtPayload = decodeJwtPayloadUnsafe(accessToken);
+    const appMeta =
+      jwtPayload?.app_metadata && typeof jwtPayload.app_metadata === "object"
+        ? (jwtPayload.app_metadata as Record<string, unknown>)
+        : {};
+    const role = String(appMeta.role || "").toLowerCase();
+    if (role === "admin" || role === "administrator" || role === "employee" || role === "staff") {
+      syncMode = "full";
+    } else {
+      syncMode = "user_scoped";
+      scopedUserId = jwtPayload?.sub ? String(jwtPayload.sub) : undefined;
+      scopedEmail = jwtPayload?.email ? String(jwtPayload.email) : undefined;
+    }
+  }
+
+  const [films, comments] = await Promise.all([
+    fetchSupabaseRestTable(url, apiKey, bearer, "films", "*"),
+    fetchSupabaseRestTable(url, apiKey, bearer, "comments", "*"),
+  ]);
+
+  let users: Record<string, unknown>[] = [];
+  let orders: Record<string, unknown>[] = [];
+  if (syncMode !== "catalog_only") {
+    [users, orders] = await Promise.all([
+      fetchSupabaseRestTable(url, apiKey, bearer, "users", "*"),
+      fetchSupabaseRestTable(url, apiKey, bearer, "orders", "*"),
+    ]);
+    if (syncMode === "user_scoped" && users.length > 0) {
+      scopedUserId = String(users[0].id || scopedUserId || "");
+      scopedEmail = String(users[0].email || scopedEmail || "");
+    }
+  }
+
+  const syncPayload: Record<string, unknown> = {
+    sync_mode: syncMode,
+    allow_empty_orders_prune: syncMode === "full",
+    scoped_user_id: scopedUserId,
+    scoped_email: scopedEmail,
+    films,
+    users,
+    orders,
+    comments,
+  };
+
+  const catalogHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ films, comments }))
+    .digest("hex");
+  const payloadHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify(syncPayload))
+    .digest("hex");
+
+  const alreadySynced =
+    syncMode === "catalog_only"
+      ? directSupabaseSyncState.lastCatalogHash === catalogHash
+      : directSupabaseSyncState.lastHash === payloadHash;
+
+  if (!options.force && alreadySynced && !directSupabaseSyncState.lastError) {
+    return {
+      ok: true,
+      skipped: true,
+      sync_mode: syncMode,
+      films_count: films.length,
+      users_count: users.length,
+      orders_count: orders.length,
+      comments_count: comments.length,
+      synced_at: directSupabaseSyncState.lastSyncedAt,
+    };
+  }
+
+  const pyResult = runPythonEngine(["sync"], syncPayload) as Record<string, unknown>;
+  const syncedAt = new Date().toISOString();
+  const summary = {
+    ok: true,
+    skipped: false,
+    sync_mode: syncMode,
+    has_service_role: hasServiceRole,
+    films_count: films.length,
+    users_count: users.length,
+    orders_count: orders.length,
+    comments_count: comments.length,
+    synced_at: syncedAt,
+    ...pyResult,
+  };
+  if (syncMode !== "catalog_only") {
+    directSupabaseSyncState.lastHash = payloadHash;
+  }
+  directSupabaseSyncState.lastCatalogHash = catalogHash;
+  directSupabaseSyncState.lastSyncedAt = syncedAt;
+  directSupabaseSyncState.lastMode = syncMode;
+  directSupabaseSyncState.lastError = null;
+  directSupabaseSyncState.lastSummary = summary;
+  return summary;
+}
+
+async function syncSvdFromSupabaseDirect(options: DirectSupabaseSyncOptions = {}) {
+  if (directSupabaseSyncState.inFlight) {
+    try {
+      const current = await directSupabaseSyncState.inFlight;
+      if (!options.force && !options.accessToken) {
+        return current;
+      }
+    } catch {
+      // Proceed to retry below
+    }
+  }
+  const job = runDirectSupabaseSyncInternal(options).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    directSupabaseSyncState.lastError = msg;
+    throw err;
+  });
+  directSupabaseSyncState.inFlight = job;
+  try {
+    return await job;
+  } finally {
+    if (directSupabaseSyncState.inFlight === job) {
+      directSupabaseSyncState.inFlight = null;
+    }
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "10mb" }));
@@ -317,6 +546,19 @@ async function startServer() {
     runPythonScript(AI_SYNC_SCRIPT, []);
   } catch (err) {
     console.error("Failed to initialize CF SQLite / SVD model:", err);
+  }
+
+  // Tự động đồng bộ trực tiếp từ Supabase -> SVD SQLite khi server khởi động & định kỳ mỗi 45 giây
+  void syncSvdFromSupabaseDirect().catch((err) => {
+    console.warn("Initial direct Supabase -> SVD sync skipped/failed:", (err as Error).message);
+  });
+  const directSyncTimer = setInterval(() => {
+    void syncSvdFromSupabaseDirect().catch((err) => {
+      console.warn("Background direct Supabase -> SVD sync warning:", (err as Error).message);
+    });
+  }, 45_000);
+  if (typeof directSyncTimer.unref === "function") {
+    directSyncTimer.unref();
   }
 
   // API Chính (Theo đặc tả ML): GET /api/recommendations/:userId
@@ -402,6 +644,35 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
+  });
+
+  // API (Direct Supabase -> SVD): Server tự kéo dữ liệu trực tiếp từ Supabase REST API sang SQLite/SVD
+  app.post("/api/cf/sync-supabase", async (req, res) => {
+    try {
+      const authHeader = String(req.headers.authorization || "");
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      const accessToken = bearerMatch ? bearerMatch[1].trim() : "";
+      const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+      const result = await syncSvdFromSupabaseDirect({
+        accessToken,
+        supabaseUrl: body.supabaseUrl ? String(body.supabaseUrl) : undefined,
+        supabaseKey: body.anonKey ? String(body.anonKey) : undefined,
+        force: Boolean(body.force),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get("/api/cf/sync-status", (_req, res) => {
+    res.json({
+      ok: !directSupabaseSyncState.lastError,
+      last_synced_at: directSupabaseSyncState.lastSyncedAt,
+      last_mode: directSupabaseSyncState.lastMode,
+      last_error: directSupabaseSyncState.lastError,
+      has_service_role: Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim()),
+    });
   });
 
   // API (Admin): Get full CF dashboard state (MovieLens seed, Website activity, SVD model metadata, settings)

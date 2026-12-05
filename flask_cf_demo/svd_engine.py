@@ -1120,95 +1120,186 @@ def record_website_activity(payload):
     return viewer_result
 
 
+SEED_COMMENT_IDS = {f"cm-{i}" for i in range(1, 15)}
+
+
 def sync_from_side_a(payload):
     """
-    Đồng bộ danh sách phim, tài khoản, đơn hàng & bình luận từ localStorage Movix sang SQLite.
+    Đồng bộ danh sách phim, tài khoản, đơn hàng & bình luận từ Supabase / Movix Web sang SQLite.
+    Hỗ trợ sync_mode:
+    - 'full': đồng bộ đầy đủ toàn bộ bảng (Admin/Staff hoặc Service Role).
+    - 'user_scoped': chỉ đối soát lịch sử đơn vé của đúng tài khoản đang đăng nhập (do RLS), tránh xóa lịch sử của người khác.
+    - 'catalog_only': chỉ đồng bộ phim & bình luận công khai, giữ nguyên watch_history hiện có.
     """
     init_db(False)
     conn = get_conn()
     cur = conn.cursor()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sync_mode = str(payload.get("sync_mode") or "full").strip().lower()
+    if sync_mode not in ("full", "user_scoped", "catalog_only"):
+        sync_mode = "full"
 
+    films_synced = 0
     for f in payload.get("films", []):
         wf_id = f.get("id")
         if not wf_id:
             continue
-        genres_str = normalize_genres_from_web(f.get("categoryIds"), f.get("genre"))
-        existing = cur.execute("SELECT id FROM movies WHERE web_film_id = ?", (wf_id,)).fetchone()
+        genres_str = normalize_genres_from_web(f.get("categoryIds") or f.get("category_ids"), f.get("genre"))
+        existing = cur.execute("SELECT id, title, genres, description FROM movies WHERE web_film_id = ?", (wf_id,)).fetchone()
+        new_title = f.get("title", "")
+        new_desc = f.get("description", "") or ""
         if existing:
-            cur.execute(
-                "UPDATE movies SET title = ?, genres = ?, description = ? WHERE id = ?",
-                (f.get("title", ""), genres_str, f.get("description", ""), existing["id"]),
-            )
+            if existing["title"] != new_title or existing["genres"] != genres_str or (existing["description"] or "") != new_desc:
+                cur.execute(
+                    "UPDATE movies SET title = ?, genres = ?, description = ? WHERE id = ?",
+                    (new_title, genres_str, new_desc, existing["id"]),
+                )
+                films_synced += 1
         else:
             cur.execute(
-                "INSERT INTO movies (web_film_id, title, genres, year, movielens_ref, description) VALUES (?, ?, ?, 2026, 'Movix Admin', ?)",
-                (wf_id, f.get("title", "Phim mới"), genres_str, f.get("description", "")),
+                "INSERT INTO movies (web_film_id, title, genres, year, movielens_ref, description) VALUES (?, ?, ?, 2026, 'Movix Supabase', ?)",
+                (wf_id, new_title or "Phim mới", genres_str, new_desc),
             )
+            films_synced += 1
 
+    user_email_by_web_id = {}
     for u in payload.get("users", []):
+        if u.get("id") and u.get("email"):
+            user_email_by_web_id[str(u.get("id"))] = str(u.get("email"))
         resolve_user_id(
             cur,
             web_user_id=u.get("id"),
             email=u.get("email"),
-            full_name=u.get("fullName") or u.get("name"),
+            full_name=u.get("fullName") or u.get("full_name") or u.get("name"),
             username=u.get("username"),
             role=u.get("role", "customer"),
         )
 
-    active_order_pairs = set()
-    for ord_item in payload.get("orders", []):
-        status = ord_item.get("orderStatus")
-        if status not in ("confirmed", "used"):
-            continue
-        uid = resolve_user_id(cur, web_user_id=ord_item.get("userId"), email=ord_item.get("email"), full_name=ord_item.get("userName"))
-        mid = resolve_movie_id(cur, web_film_id=ord_item.get("filmId"), title=ord_item.get("filmTitle"))
-        if uid and mid:
-            active_order_pairs.add((uid, mid))
-            src = "order_used" if status == "used" else "order_confirmed"
-            cur.execute(
-                """
-                INSERT INTO watch_history (user_id, movie_id, source, order_id, watched_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, movie_id) DO UPDATE SET
-                    source = CASE WHEN excluded.source = 'order_used' THEN 'order_used' ELSE watch_history.source END
-                """,
-                (uid, mid, src, str(ord_item.get("id") or ""), now_str),
-            )
+    watch_changed = False
+    orders_list = payload.get("orders", [])
+    if sync_mode != "catalog_only":
+        active_order_pairs = set()
+        for ord_item in orders_list:
+            status = ord_item.get("orderStatus") or ord_item.get("order_status")
+            if status not in ("confirmed", "used"):
+                continue
+            ord_web_uid = ord_item.get("userId") or ord_item.get("user_id")
+            ord_email = ord_item.get("email") or user_email_by_web_id.get(str(ord_web_uid or ""), "")
+            ord_uname = ord_item.get("userName") or ord_item.get("user_name")
+            ord_film_id = ord_item.get("filmId") or ord_item.get("film_id")
+            ord_film_title = ord_item.get("filmTitle") or ord_item.get("film_title")
+            uid = resolve_user_id(cur, web_user_id=ord_web_uid, email=ord_email, full_name=ord_uname)
+            mid = resolve_movie_id(cur, web_film_id=ord_film_id, title=ord_film_title)
+            if uid and mid:
+                active_order_pairs.add((uid, mid))
+                src = "order_used" if status == "used" else "order_confirmed"
+                existing_wh = cur.execute(
+                    "SELECT id, source, order_id FROM watch_history WHERE user_id = ? AND movie_id = ?",
+                    (uid, mid),
+                ).fetchone()
+                if not existing_wh:
+                    cur.execute(
+                        "INSERT INTO watch_history (user_id, movie_id, source, order_id, watched_at) VALUES (?, ?, ?, ?, ?)",
+                        (uid, mid, src, str(ord_item.get("id") or ""), now_str),
+                    )
+                    watch_changed = True
+                elif existing_wh["source"] != src and src == "order_used":
+                    cur.execute("UPDATE watch_history SET source = 'order_used' WHERE id = ?", (existing_wh["id"],))
+                    watch_changed = True
 
-    existing_order_watches = cur.execute(
-        "SELECT id, user_id, movie_id FROM watch_history WHERE source IN ('order_confirmed', 'order_used', 'booked')"
-    ).fetchall()
-    for row in existing_order_watches:
-        if (row["user_id"], row["movie_id"]) not in active_order_pairs:
-            cur.execute("DELETE FROM watch_history WHERE id = ?", (row["id"],))
+        if sync_mode == "full" and (len(orders_list) > 0 or bool(payload.get("allow_empty_orders_prune"))):
+            existing_order_watches = cur.execute(
+                "SELECT id, user_id, movie_id FROM watch_history WHERE source IN ('order_confirmed', 'order_used', 'booked')"
+            ).fetchall()
+            for row in existing_order_watches:
+                if (row["user_id"], row["movie_id"]) not in active_order_pairs:
+                    cur.execute("DELETE FROM watch_history WHERE id = ?", (row["id"],))
+                    watch_changed = True
+        elif sync_mode == "user_scoped":
+            scoped_uid = None
+            s_web_uid = payload.get("scoped_user_id")
+            s_email = payload.get("scoped_email")
+            if s_web_uid:
+                row_u = cur.execute("SELECT id FROM users WHERE web_user_id = ?", (str(s_web_uid),)).fetchone()
+                if row_u:
+                    scoped_uid = row_u["id"]
+            if scoped_uid is None and s_email:
+                row_u = cur.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (str(s_email).strip(),)).fetchone()
+                if row_u:
+                    scoped_uid = row_u["id"]
+            if scoped_uid is not None:
+                scoped_watches = cur.execute(
+                    "SELECT id, user_id, movie_id FROM watch_history WHERE user_id = ? AND source IN ('order_confirmed', 'order_used', 'booked')",
+                    (scoped_uid,),
+                ).fetchall()
+                for row in scoped_watches:
+                    if (row["user_id"], row["movie_id"]) not in active_order_pairs:
+                        cur.execute("DELETE FROM watch_history WHERE id = ?", (row["id"],))
+                        watch_changed = True
 
     has_new_reviews = False
+    reviews_synced = 0
     for cm in payload.get("comments", []):
-        uid = resolve_user_id(cur, web_user_id=cm.get("userId"), full_name=cm.get("userName"))
-        mid = resolve_movie_id(cur, web_film_id=cm.get("filmId"), title=cm.get("filmTitle"))
+        cm_id = str(cm.get("id") or "")
+        if cm_id in SEED_COMMENT_IDS:
+            continue
+        cm_web_uid = cm.get("userId") or cm.get("user_id")
+        cm_email = cm.get("email") or user_email_by_web_id.get(str(cm_web_uid or ""), "")
+        cm_uname = cm.get("userName") or cm.get("user_name")
+        cm_film_id = cm.get("filmId") or cm.get("film_id")
+        cm_film_title = cm.get("filmTitle") or cm.get("film_title")
+        uid = resolve_user_id(cur, web_user_id=cm_web_uid, email=cm_email, full_name=cm_uname)
+        mid = resolve_movie_id(cur, web_film_id=cm_film_id, title=cm_film_title)
         if uid and mid and cm.get("rate"):
             rating_val = max(1.0, min(5.0, float(cm["rate"])))
-            # Kiểm tra xem có phải dữ liệu seed ban đầu không
-            is_seed = str(cm.get("id", "")) in {"cm-1", "cm-2", "cm-3", "cm-4"}
-            if not is_seed:
+            content_val = str(cm.get("content") or "")
+            existing_wr = cur.execute(
+                "SELECT id, rating, comment, source FROM website_ratings WHERE user_id = ? AND movie_id = ?",
+                (uid, mid),
+            ).fetchone()
+            if not existing_wr:
                 cur.execute(
                     """
-                    INSERT OR IGNORE INTO website_ratings (user_id, movie_id, rating, comment, source, created_at, included_in_model)
+                    INSERT INTO website_ratings (user_id, movie_id, rating, comment, source, created_at, included_in_model)
                     VALUES (?, ?, ?, ?, 'website_review', ?, 0)
                     """,
-                    (uid, mid, rating_val, str(cm.get("content") or ""), now_str),
+                    (uid, mid, rating_val, content_val, now_str),
                 )
-                if cur.rowcount and cur.rowcount > 0:
-                    has_new_reviews = True
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO watch_history (user_id, movie_id, source, order_id, watched_at)
+                    VALUES (?, ?, 'website_review', ?, ?)
+                    """,
+                    (uid, mid, str(cm.get("orderId") or cm.get("order_id") or ""), now_str),
+                )
+                has_new_reviews = True
+                reviews_synced += 1
+            elif existing_wr["source"] != "website_review" or abs(float(existing_wr["rating"]) - rating_val) > 1e-6 or (existing_wr["comment"] or "") != content_val:
+                cur.execute(
+                    """
+                    UPDATE website_ratings
+                    SET rating = ?, comment = ?, source = 'website_review', created_at = ?, included_in_model = 0
+                    WHERE id = ?
+                    """,
+                    (rating_val, content_val, now_str, existing_wr["id"]),
+                )
+                has_new_reviews = True
+                reviews_synced += 1
 
     conn.commit()
     conn.close()
-    if has_new_reviews:
+    if has_new_reviews or watch_changed:
         train_and_save_model()
-    else:
+    elif films_synced > 0:
         sync_ai_recommendation(retrain_ai_model=False)
-    return {"ok": True, "auto_retrained": has_new_reviews}
+    return {
+        "ok": True,
+        "sync_mode": sync_mode,
+        "films_synced": films_synced,
+        "watch_history_changed": watch_changed,
+        "reviews_synced": reviews_synced,
+        "auto_retrained": bool(has_new_reviews or watch_changed),
+    }
 
 
 def get_dashboard_state(active_user_id=1, alpha=None, genre_filter=None):

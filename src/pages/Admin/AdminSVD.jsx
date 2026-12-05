@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { cfService, subscribeDb } from "../../lib/supabaseClient.js";
+import { cfService, dbService, getSupabaseConfig, subscribeDb } from "../../lib/supabaseClient.js";
 
 const SOURCE_LABELS = {
   website_review: "Đánh giá sao trên Web",
@@ -230,9 +230,19 @@ export default function AdminSVD() {
     setError("");
     setNotice("");
     try {
-      await cfService.syncCatalog();
-      await fetchState(activeUserId, hasUnsavedSettings ? settingsForm : null);
-      setNotice("Đã đồng bộ lại Phim, Tài khoản, Vé đặt và Đánh giá từ Website sang SQLite.");
+      const cfg = getSupabaseConfig();
+      if (cfg?.url && cfg?.anonKey) {
+        const directRes = await cfService.syncDirectFromSupabase({ force: true });
+        await dbService.pullFromRemote({ automatic: true }).catch(() => null);
+        await fetchState(activeUserId, hasUnsavedSettings ? settingsForm : null);
+        setNotice(
+          `Đã đồng bộ trực tiếp từ Supabase sang SQLite (${directRes.films_count || 0} phim, ${directRes.orders_count || 0} đơn vé, ${directRes.comments_count || 0} đánh giá).`
+        );
+      } else {
+        await cfService.syncCatalog({ force: true });
+        await fetchState(activeUserId, hasUnsavedSettings ? settingsForm : null);
+        setNotice("Đã đồng bộ lại Phim, Tài khoản, Vé đặt và Đánh giá từ Website sang SQLite.");
+      }
     } catch (err) {
       setError(err.message || "Đồng bộ thất bại");
     } finally {
